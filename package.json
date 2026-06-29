@@ -1,0 +1,19 @@
+{
+  "name": "gsearch-index-updater",
+  "version": "1.0.0",
+  "description": "GSC Sitemap Indexer with Google Indexing API integration",
+  "main": "main.py",
+  "scripts": {
+    "release": "standard-version"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alex-lik/GSearchIndexUpdater.git"
+  },
+  "keywords": ["google", "search-console", "indexing", "sitemap"],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "standard-version": "^9.5.0"
+  }
+}
