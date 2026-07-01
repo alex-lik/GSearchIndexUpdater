@@ -193,7 +193,7 @@ def get_indexing_service(sa_file: str):
     if not os.path.exists(sa_file):
         print(f"❌  Файл '{sa_file}' не найден.")
         print("    Скачай JSON-ключ сервисного аккаунта из Google Cloud Console.")
-        sys.exit(1)
+        sys.exit(0)
 
     gsc_creds = service_account.Credentials.from_service_account_file(
         sa_file,
@@ -318,6 +318,14 @@ def process_site(
     gsc_service = get_gsc_service(sa_file)
     all_urls = fetch_urls_from_sitemap(homepage_url, sitemap_url)
 
+    indexing_service = None
+    if not dry_run:
+        try:
+            indexing_service = get_indexing_service(sa_file)
+        except Exception as e:
+            print(f"⚠️  Indexing API недоступен: {e}")
+            print("    Переключаюсь в режим только проверки.")
+
     if not all_urls:
         print("⚠️  Sitemap не содержит URL. Пропускаем.")
         return
@@ -326,7 +334,6 @@ def process_site(
     total = len(urls)
     indexed = failed = submitted = 0
     report = []
-    indexing_service = None if dry_run else get_indexing_service(sa_file)
 
     print(f"{'═'*62}")
     print(f"  GSC Sitemap Indexer  |  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
