@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [1.2.0](https://github.com/alex-lik/GSearchIndexUpdater/compare/v1.1.1...v1.2.0) (2026-10-12)
+
+
+### Features
+
+* send only indexable pages, re-check stale GSC blocks live, list results ([b0671c4](https://github.com/alex-lik/GSearchIndexUpdater/commit/b0671c4c1a72b575ee6da589bb1ce3ba93da9a7d))
+
 ### [1.1.1](https://github.com/alex-lik/GSearchIndexUpdater/compare/v1.1.0...v1.1.1) (2026-07-01)
 
 
