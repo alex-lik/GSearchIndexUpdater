@@ -109,10 +109,10 @@ python main.py --sa my_key.json
 
 ## Результат
 
-Для каждого сайта создаётся JSON-отчёт в формате:
+Для каждого сайта создаётся JSON-отчёт в папке `reports/` (в гитигноре) в формате:
 
 ```
-gsc_report_<site_name>_<YYYYMMDD_HHMMSS>.json
+reports/gsc_report_<site_name>_<YYYYMMDD_HHMMSS>.json
 ```
 
 Пример структуры:
