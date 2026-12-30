@@ -1,6 +1,6 @@
 {
   "name": "gsearch-index-updater",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "GSC Sitemap Indexer with Google Indexing API integration",
   "main": "main.py",
   "scripts": {
