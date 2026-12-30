@@ -17,7 +17,8 @@ GSC Sitemap Indexer
 ПОДГОТОВКА (один раз):
   1. https://console.cloud.google.com/ → создай проект
   2. APIs & Services → Library → включи:
-         - "Google Search Console API"
+         - "Google Search Console API"  (проверка статуса)
+         - "Web Search Indexing API"   (отправка URL на переиндексацию)
   3. Credentials → Create Credentials → Service Account
      → Скачай JSON-ключ → сохрани как "service_account.json"
   4. Скопируй email сервисного аккаунта
@@ -42,21 +43,64 @@ import time
 import os
 import sys
 import argparse
+import urllib.error
+import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from usp.fetch_parse import SitemapFetcher
+from usp.objects.sitemap import InvalidSitemap
 from usp.tree import sitemap_tree_for_homepage
 
 # ══════════════════════════════════════════════════════════════════
 #  🗄️  БАЗА ДАННЫХ ДЛЯ ОТСЛЕЖИВАНИЯ ИНДЕКСАЦИИ
 # ══════════════════════════════════════════════════════════════════
 
+load_dotenv()
+
 DB_PATH = os.getenv("DB_PATH", "index_status.db")
 REPORTS_DIR = os.getenv("REPORTS_DIR", "reports")
+
+
+def _env_int_or_none(name: str) -> int | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        print(f"⚠️  {name}={raw!r} не является числом, игнорирую.")
+        return None
+    if value <= 0:
+        print(f"⚠️  {name}={value} должно быть положительным, игнорирую.")
+        return None
+    return value
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"⚠️  {name}={raw!r} не является числом, беру {default}.")
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        print(f"⚠️  {name}={raw!r} не является числом, беру {default}.")
+        return default
 
 VERDICT_RU = {
     "PASS": "✅ Проиндексировано",
@@ -97,6 +141,8 @@ BLOCKED_COVERAGE_MARKERS = (
     "forbidden",
     "unauthorized",
     "access denied",
+    "error",
+    "anomaly",
 )
 
 
@@ -131,11 +177,33 @@ def is_blocked_from_indexing(
     return False, ""
 
 
+def _same_page(a: str, b: str) -> bool:
+    """Считает два URL одной страницей, игнорируя схему, www и завершающий слеш."""
+    def norm(u: str):
+        p = urllib.parse.urlsplit(u)
+        host = (p.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        port = p.port
+        if (p.scheme.lower(), port) in (("http", 80), ("https", 443)):
+            port = None
+        return host, port, urllib.parse.unquote(p.path or "/").rstrip("/")
+    try:
+        return norm(a) == norm(b)
+    except Exception:
+        return a.rstrip("/") == b.rstrip("/")
+
+
+def _robots_tokens(text: str) -> set[str]:
+    return {t for t in re.split(r"[^a-z]+", (text or "").lower()) if t}
+
+
 def fetch_live_robots(url: str, timeout: int = 20) -> dict:
-    """Проверяет страницу вживую: 200, без редиректа и без noindex.
+    """Проверяет страницу вживую: 200, без редиректа на другую страницу и без noindex.
 
     Нужно, т.к. данные GSC-краула могут быть старыми: страницу уже
     могли открыть для индексации, а GSC всё ещё помнит старый noindex/404.
+    Учитывает meta robots/googlebot с токенами noindex|none и X-Robots-Tag.
     Возвращает dict: ok, status, final_url, robots_meta, x_robots, note.
     """
     try:
@@ -146,22 +214,34 @@ def fetch_live_robots(url: str, timeout: int = 20) -> dict:
         status = getattr(resp, "status", 200)
         final_url = resp.geturl()
         x_robots = (resp.headers.get("X-Robots-Tag") or "").strip()
-        html = resp.read(300_000).decode("utf-8", errors="replace")
+        html = resp.read(1_000_000).decode("utf-8", errors="replace")
         meta = ""
+        blocked_meta = False
         for tag in re.findall(r"<meta[^>]+>", html, re.I):
-            if "robots" in tag.lower():
-                m = re.search(r"content\s*=\s*[\"']([^\"']+)", tag, re.I)
-                meta = m.group(1) if m else tag
-                break
+            name_m = re.search(r"\bname\s*=\s*[\"']([^\"']+)", tag, re.I)
+            content_m = re.search(r"\bcontent\s*=\s*[\"']([^\"']+)", tag, re.I)
+            name = (name_m.group(1).strip().lower() if name_m else "")
+            content = (content_m.group(1).strip() if content_m else "")
+            if name in ("robots", "googlebot") or (not name and "robots" in tag.lower()):
+                if content and not meta:
+                    meta = content
+                tokens = _robots_tokens(content)
+                if "noindex" in tokens or "none" in tokens:
+                    blocked_meta = True
         base = {"status": status, "final_url": final_url,
                 "robots_meta": meta, "x_robots": x_robots}
-        if final_url.rstrip("/") != url.rstrip("/"):
+        x_tokens = _robots_tokens(x_robots)
+        if blocked_meta or "noindex" in x_tokens or "none" in x_tokens:
+            return {**base, "ok": False, "note": f"noindex вживую ({meta or x_robots})"}
+        if not _same_page(final_url, url):
             return {**base, "ok": False, "note": f"redirect -> {final_url}"}
         if status != 200:
             return {**base, "ok": False, "note": f"HTTP {status}"}
-        if "noindex" in f"{meta} {x_robots}".lower():
-            return {**base, "ok": False, "note": f"noindex вживую ({meta or x_robots})"}
-        return {**base, "ok": True, "note": f"index вживую ({meta or 'no robots meta'})"}
+        redir_note = f"redirect-equivalent -> {final_url}; " if final_url != url else ""
+        return {**base, "ok": True, "note": f"{redir_note}index вживую ({meta or 'no robots meta'})"}
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "status": e.code, "final_url": e.geturl() or url,
+                "robots_meta": "", "x_robots": "", "note": f"HTTP {e.code}"}
     except Exception as e:
         return {"ok": False, "status": None, "final_url": url,
                 "robots_meta": "", "x_robots": "", "note": f"live-check error: {e}"}
@@ -169,6 +249,9 @@ def fetch_live_robots(url: str, timeout: int = 20) -> dict:
 
 def init_db():
     """Создаёт таблицу для хранения статусов URL."""
+    parent = os.path.dirname(os.path.abspath(DB_PATH))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
@@ -206,6 +289,22 @@ def get_cached_status(url: str) -> dict | None:
     return None
 
 
+def _is_cache_fresh(cached: dict, ttl_days: int) -> bool:
+    """True, если запись PASS не старше ttl_days (иначе нужна перепроверка)."""
+    if ttl_days < 0:
+        return False
+    checked_at = cached.get("checked_at")
+    if not checked_at:
+        return False
+    try:
+        checked = datetime.fromisoformat(str(checked_at).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if checked.tzinfo is not None:
+        checked = checked.replace(tzinfo=None)
+    return (datetime.now() - checked) <= timedelta(days=ttl_days)
+
+
 def save_status(url: str, data: dict):
     """Сохраняет статус URL в БД."""
     conn = sqlite3.connect(DB_PATH)
@@ -230,14 +329,19 @@ def save_status(url: str, data: dict):
 #  ⚙️  ЗАГРУЗКА .env
 # ══════════════════════════════════════════════════════════════════
 
-load_dotenv()
-
-# ── Дефолтные значения ──────────────────────────────────────────
+# ── Дефолтные значения (.env уже загружен выше) ─────────────────
 DEFAULT_DRY_RUN      = os.getenv("DRY_RUN", "false").strip().lower() == "true"
-DEFAULT_LIMIT_STR    = os.getenv("LIMIT", "").strip()
-DEFAULT_LIMIT        = int(DEFAULT_LIMIT_STR) if DEFAULT_LIMIT_STR else None
-REQUEST_DELAY        = float(os.getenv("REQUEST_DELAY", "1.5"))
+DEFAULT_LIMIT        = _env_int_or_none("LIMIT")
+REQUEST_DELAY        = max(0.0, _env_float("REQUEST_DELAY", 1.5))
 DEFAULT_SA           = os.getenv("DEFAULT_SA", "service_account.json")
+CACHE_TTL_DAYS       = max(0, _env_int("CACHE_TTL_DAYS", 30))
+GSC_DAILY_LIMIT      = max(1, _env_int("GSC_DAILY_LIMIT", 2000))
+INDEXING_DAILY_LIMIT = max(1, _env_int("INDEXING_DAILY_LIMIT", 200))
+
+# Счётчики в пределах одного процесса (несколько сайтов делят квоту проекта)
+_gsc_inspect_calls: dict[str, int] = {}
+_indexing_attempts = 0
+_indexing_stopped_reason = ""
 
 # ── Парсим список сайтов из .env ────────────────────────────────
 SITE_NAMES_ENV = os.getenv("SITE_NAMES", "").strip()
@@ -262,29 +366,25 @@ if SITE_NAMES_ENV:
 #  🔐  АВТОРИЗАЦИЯ
 # ══════════════════════════════════════════════════════════════════
 
-def get_gsc_service(sa_file: str):
+def _load_sa_credentials(sa_file: str, scope: str):
     if not os.path.exists(sa_file):
-        print(f"❌  Файл '{sa_file}' не найден.")
-        print("    Скачай JSON-ключ сервисного аккаунта из Google Cloud Console.")
-        sys.exit(1)
+        raise FileNotFoundError(
+            f"Файл '{sa_file}' не найден. "
+            "Скачай JSON-ключ сервисного аккаунта из Google Cloud Console."
+        )
+    return service_account.Credentials.from_service_account_file(sa_file, scopes=[scope])
 
-    gsc_creds = service_account.Credentials.from_service_account_file(
-        sa_file,
-        scopes=["https://www.googleapis.com/auth/webmasters.readonly"],
+
+def get_gsc_service(sa_file: str):
+    gsc_creds = _load_sa_credentials(
+        sa_file, "https://www.googleapis.com/auth/webmasters.readonly"
     )
-
     return build("searchconsole", "v1", credentials=gsc_creds)
 
 
 def get_indexing_service(sa_file: str):
-    if not os.path.exists(sa_file):
-        print(f"❌  Файл '{sa_file}' не найден.")
-        print("    Скачай JSON-ключ сервисного аккаунта из Google Cloud Console.")
-        sys.exit(1)
-
-    gsc_creds = service_account.Credentials.from_service_account_file(
-        sa_file,
-        scopes=["https://www.googleapis.com/auth/indexing"],
+    gsc_creds = _load_sa_credentials(
+        sa_file, "https://www.googleapis.com/auth/indexing"
     )
 
     # ВАЖНО:
@@ -306,18 +406,61 @@ def fetch_urls_from_sitemap(homepage_url: str, sitemap_url: str | None = None) -
     Поддерживает: sitemapindex, urlset, .xml.gz, news/video/image sitemaps.
     Если sitemap_url не задан — ищет автоматически через homepage.
     """
-    target = sitemap_url if sitemap_url else homepage_url
+    if sitemap_url:
+        # Задан конкретный sitemap URL — парсим именно его (и вложенные),
+        # без homepage-discovery через robots/известные пути.
+        print(f"🗺️  Парсинг sitemap: {sitemap_url}")
+        print("    (поддерживаются вложенные sitemapindex и .gz-форматы)\n")
+        tree = SitemapFetcher(url=sitemap_url, recursion_level=0).sitemap()
+        if isinstance(tree, InvalidSitemap):
+            raise RuntimeError(f"Не удалось распарсить sitemap: {sitemap_url}")
+        urls = [page.url for page in tree.all_pages() if page.url]
+    else:
+        print(f"🗺️  Поиск sitemap для сайта: {homepage_url}")
+        print("    (сначала robots.txt, при необходимости — известные пути)\n")
+        # Сначала только robots.txt (без проб известных путей, включая admin/*);
+        # если там sitemap нет — тогда уже известные пути как fallback.
+        tree = sitemap_tree_for_homepage(homepage_url, use_known_paths=False)
+        urls = [page.url for page in tree.all_pages() if page.url]
+        if not urls:
+            tree = sitemap_tree_for_homepage(homepage_url, use_known_paths=True)
+            urls = [page.url for page in tree.all_pages() if page.url]
+    if not urls:
+        raise RuntimeError(f"Sitemap не содержит URL: {sitemap_url or homepage_url}")
+    return urls
 
-    print(f"🗺️  Парсинг sitemap: {target}")
-    print("    (поддерживаются вложенные sitemapindex и .gz-форматы)\n")
 
-    try:
-        tree  = sitemap_tree_for_homepage(target)
-        urls  = [page.url for page in tree.all_pages() if page.url]
-        return urls
-    except Exception as e:
-        print(f"❌  Ошибка парсинга sitemap: {e}")
-        sys.exit(1)
+def _http_error_message(e: HttpError) -> str:
+    """Безопасно достаёт текст ошибки Google API (тело может быть не JSON)."""
+    content = getattr(e, "content", None)
+    if content:
+        try:
+            text = (
+                content.decode("utf-8", errors="replace")
+                if isinstance(content, (bytes, bytearray))
+                else str(content)
+            )
+            data = json.loads(text)
+            if isinstance(data, dict):
+                err = data.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    return str(err["message"])
+                if isinstance(err, str) and err:
+                    return err
+                if data.get("message"):
+                    return str(data["message"])
+        except Exception:
+            pass
+    return str(e) or repr(e)
+
+
+def _is_quota_error(text: str) -> bool:
+    """True для quota/rate-limit ошибок Google (429, quota exceeded и т.п.)."""
+    low = (text or "").lower()
+    return any(m in low for m in (
+        "quota", "429", "rate limit", "ratelimit", "too many requests",
+        "daily limit", "usage limit", "resource_exhausted", "resource exhausted",
+    ))
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -352,7 +495,7 @@ def check_indexing_status(gsc_service, site_url: str, inspect_url: str) -> dict:
         }
 
     except HttpError as e:
-        msg = json.loads(e.content).get("error", {}).get("message", str(e))
+        msg = _http_error_message(e)
         return {"ok": False, "is_indexed": False, "error": msg}
     except Exception as e:
         return {"ok": False, "is_indexed": False, "error": str(e)}
@@ -375,16 +518,19 @@ def submit_url_for_indexing(indexing_service, url: str) -> dict:
         response = indexing_service.urlNotifications().publish(body=body).execute()
         return {"ok": True, "response": response}
     except HttpError as e:
-        msg = json.loads(e.content).get("error", {}).get("message", str(e))
+        msg = _http_error_message(e)
         return {"ok": False, "error": msg}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
 
 def progress_bar(current: int, total: int, width: int = 30) -> str:
-    filled = int(width * current / total) if total else 0
-    bar    = "█" * filled + "░" * (width - filled)
-    pct    = int(100 * current / total) if total else 0
+    if total <= 0:
+        return f"[{'░' * width}] 0% (0/0)"
+    ratio = min(max(current, 0), total) / total
+    filled = int(width * ratio)
+    pct = int(100 * ratio)
+    bar = "█" * filled + "░" * (width - filled)
     return f"[{bar}] {pct}% ({current}/{total})"
 
 
@@ -401,21 +547,36 @@ def process_site(
     dry_run: bool,
     limit: int | None,
 ):
+    global _indexing_attempts, _indexing_stopped_reason
     print(f"\n{'═'*62}")
     print(f"  🌐 Сайт: {site_name}  ({homepage_url})")
     if gsc_property:
         print(f"  🔍 GSC Property: {gsc_property}")
     print(f"{'═'*62}\n")
 
+    def _close(svc) -> None:
+        try:
+            close = getattr(svc, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            pass
+
     init_db()
-    gsc_service = get_gsc_service(sa_file)
-    all_urls = fetch_urls_from_sitemap(homepage_url, sitemap_url)
+    try:
+        gsc_service = get_gsc_service(sa_file)
+    except Exception as e:
+        print(f"❌  GSC API недоступен для сайта {site_name}: {e}")
+        print("    Пропускаю этот сайт, остальные продолжат.")
+        return
 
     indexing_service = None
     indexing_error = ""
     if not dry_run:
         try:
             indexing_service = get_indexing_service(sa_file)
+            print("ℹ️  Indexing API официально для JobPosting/BroadcastEvent; "
+                  "для обычных страниц Google может проигнорировать отправку.")
         except Exception as e:
             indexing_error = str(e) or repr(e)
             print(f"⚠️  Indexing API недоступен: {indexing_error}")
@@ -425,11 +586,27 @@ def process_site(
     else:
         print("ℹ️  Dry-run режим: отправка отключена, нуждающиеся страницы будут показаны списком в конце.")
 
-    if not all_urls:
-        print("⚠️  Sitemap не содержит URL. Пропускаем.")
+    try:
+        all_urls_raw = fetch_urls_from_sitemap(homepage_url, sitemap_url)
+    except Exception as e:
+        print(f"❌  Ошибка парсинга sitemap: {e}")
+        print("    Пропускаю этот сайт, остальные продолжат.")
+        _close(gsc_service)
+        _close(indexing_service)
         return
 
-    urls  = all_urls[:limit] if limit else all_urls
+    # Дедупликация с сохранением порядка: дубли в sitemap не должны дважды
+    # расходовать квоты GSC/Indexing API.
+    all_urls = list(dict.fromkeys(all_urls_raw))
+    quota_property = gsc_property or homepage_url
+
+    if not all_urls:
+        print("⚠️  Sitemap не содержит URL. Пропускаем.")
+        _close(gsc_service)
+        _close(indexing_service)
+        return
+
+    urls  = all_urls[:max(limit, 0)] if limit is not None else all_urls
     total = len(urls)
     indexed = failed = submitted = submit_errors = blocked = 0
     pending: list[dict] = []          # нуждаются в отправке, но не отправлены (dry-run / нет API)
@@ -443,16 +620,18 @@ def process_site(
     print(f"  Сайт: {homepage_url}")
     print(f"  SA-файл: {sa_file}")
     print(f"  Найдено URL в sitemap: {len(all_urls)}")
-    if limit:  print(f"  Лимит: первые {limit} URL")
+    if len(all_urls_raw) != len(all_urls):
+        print(f"  (в sitemap было {len(all_urls_raw)}, дублей убрано: {len(all_urls_raw) - len(all_urls)})")
+    if limit is not None:  print(f"  Лимит: первые {limit} URL")
     print(f"{'═'*62}\n")
 
     for i, url in enumerate(urls, 1):
         print(progress_bar(i - 1, total))
         print(f"[{i:>{len(str(total))}}/{total}] {url}")
 
-        # Проверяем кэш: если страница уже проиндексирована — пропускаем
+        # Проверяем кэш: свежий PASS пропускаем, протухший — перепроверяем
         cached = get_cached_status(url)
-        if cached and cached.get("verdict") == "PASS":
+        if cached and cached.get("verdict") == "PASS" and _is_cache_fresh(cached, CACHE_TTL_DAYS):
             print(f"         {VERDICT_RU.get('PASS', '✅ Проиндексировано')} (из кэша)")
             entry = {
                 "url": url,
@@ -468,7 +647,53 @@ def process_site(
             time.sleep(REQUEST_DELAY)
             continue
 
-        status = check_indexing_status(gsc_service, gsc_property or homepage_url, url)
+        if _gsc_inspect_calls.get(quota_property, 0) >= GSC_DAILY_LIMIT:
+            remaining = urls[i - 1:]
+            print(f"⚠️  Локальный лимит GSC inspect ({GSC_DAILY_LIMIT}/сутки на property) исчерпан. "
+                  f"Осталось непроверено: {len(remaining)} — повторите запуск завтра.")
+            for rem_url in remaining:
+                failed += 1
+                report.append({
+                    "url": rem_url,
+                    "action": "check_error",
+                    "error": f"GSC daily limit guard ({GSC_DAILY_LIMIT}) exceeded; rerun tomorrow",
+                })
+            break
+
+        status = None
+        quota_hit = False
+        for attempt in range(3):
+            _gsc_inspect_calls[quota_property] = _gsc_inspect_calls.get(quota_property, 0) + 1
+            status = check_indexing_status(gsc_service, quota_property, url)
+            if status["ok"]:
+                break
+            err_low = str(status.get("error", "")).lower()
+            if _is_quota_error(err_low):
+                # Квота кончилась: повторять бессмысленно, останавливаем проверки.
+                quota_hit = True
+                break
+            transient = any(m in err_low for m in ("internal error", "timeout", "timed out", "temporar", "503"))
+            if attempt >= 2 or not transient:
+                break
+            wait = REQUEST_DELAY * (attempt + 1) * 2
+            print(f"         ↻ Транзитная ошибка GSC, повтор {attempt + 1}/2 через {wait:.1f}с…")
+            time.sleep(wait)
+
+        if quota_hit:
+            err = status.get("error", "quota exceeded") if status else "quota exceeded"
+            remaining = urls[i:]
+            print(f"⚠️  Google вернул quota/429 по GSC: {err}")
+            print(f"    Останавливаю проверки этого запуска. Непроверено: {len(remaining)} — повторите завтра.")
+            failed += 1
+            report.append({"url": url, "action": "check_error", "error": err})
+            for rem_url in remaining:
+                failed += 1
+                report.append({
+                    "url": rem_url,
+                    "action": "check_error",
+                    "error": "GSC quota exceeded (stopped); rerun tomorrow",
+                })
+            break
 
         if not status["ok"]:
             err = status.get("error", "unknown error")
@@ -529,7 +754,16 @@ def process_site(
             if send_it:
                 # Страница открыта для индексации, но не в индексе — надо отправить
                 entry["action"] = "needs_submit"
-                if indexing_service:
+                if indexing_service and (_indexing_attempts >= INDEXING_DAILY_LIMIT or _indexing_stopped_reason):
+                    cause = _indexing_stopped_reason or f"лимит Indexing API ({INDEXING_DAILY_LIMIT}/сутки на проект) исчерпан; повторите завтра"
+                    print(f"         📋 Требует отправки (не отправлена: {cause})")
+                    pending.append({
+                        "url": url,
+                        "coverage_state": status.get("coverage_state"),
+                        "cause": cause,
+                    })
+                elif indexing_service:
+                    _indexing_attempts += 1
                     print("         📤 Отправка на переиндексацию...")
                     submit_result = submit_url_for_indexing(indexing_service, url)
                     if submit_result["ok"]:
@@ -551,6 +785,9 @@ def process_site(
                             "coverage_state": status.get("coverage_state"),
                             "error": err,
                         })
+                        if _is_quota_error(err):
+                            _indexing_stopped_reason = "Google вернул quota/429 по Indexing API; отправка остановлена, повторите завтра"
+                            print(f"         🛑 {_indexing_stopped_reason}")
                 else:
                     cause = "dry-run" if dry_run else (
                         f"Indexing API недоступен: {indexing_error}" if indexing_error
@@ -602,7 +839,7 @@ def process_site(
             extra = it.get(extra_key, "")
             suffix = f"  —  {extra}" if extra else ""
             err = it.get("error") or it.get("cause") or ""
-            if err and len(items) <= 200:
+            if err:
                 suffix += f"  [{err}]"
             print(f"     {n}. {it['url']}{suffix}")
         if len(items) > 200:
@@ -653,6 +890,8 @@ def process_site(
             f, ensure_ascii=False, indent=2, default=str,
         )
     print(f"💾 Отчёт сохранён: {path}\n")
+    _close(gsc_service)
+    _close(indexing_service)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -663,22 +902,26 @@ def run_all(sites: dict, dry_run: bool, limit: int | None):
     if not sites:
         print("⚠️  Нет сайтов для обработки.")
         print("   Укажи SITE_NAMES в .env или используй --sites.")
-        sys.exit(0)
+        sys.exit(1)
 
     print(f"{'█'*62}")
     print(f"  МУЛЬТИ-САЙТ ЗАПУСК | {len(sites)} сайт(ов)")
     print(f"{'█'*62}")
 
     for name, cfg in sites.items():
-        process_site(
-            site_name   = name,
-            homepage_url = cfg["url"],
-            sitemap_url  = cfg["sitemap"],
-            gsc_property = cfg.get("gsc_property"),
-            sa_file     = cfg["sa"],
-            dry_run     = dry_run,
-            limit       = limit,
-        )
+        try:
+            process_site(
+                site_name   = name,
+                homepage_url = cfg["url"],
+                sitemap_url  = cfg["sitemap"],
+                gsc_property = cfg.get("gsc_property"),
+                sa_file     = cfg["sa"],
+                dry_run     = dry_run,
+                limit       = limit,
+            )
+        except Exception as e:
+            print(f"❌  Сайт {name} завершился с ошибкой: {e}")
+            print("    Продолжаю со следующими сайтами.")
 
     print(f"\n{'█'*62}")
     print(f"  ✅ ВСЕ САЙТЫ ОБРАБОТАНЫ")
@@ -711,6 +954,8 @@ if __name__ == "__main__":
         help="Только проверить, НЕ отправлять на индексацию")
 
     args = parser.parse_args()
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit не может быть отрицательным")
 
     # ── Приоритет: CLI → .env → дефолты ──────────────────────────
     dry_run = args.dry_run or DEFAULT_DRY_RUN
@@ -752,7 +997,7 @@ if __name__ == "__main__":
     if not SITES_FROM_ENV:
         print("⚠️  Нет сайтов для обработки.")
         print("   Укажи SITE_NAMES в .env или используй --site / --sites.")
-        sys.exit(0)
+        sys.exit(1)
 
     sites = {}
     for name, cfg in SITES_FROM_ENV.items():
